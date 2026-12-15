@@ -4377,6 +4377,23 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertIsInstance(b, warnings.catch_warnings)
         self.assertIsNot(a, b)
 
+    def test_catch_warnings_explicit_enter_exit(self):
+        cnt = CompileCounter()
+
+        @torch.compile(backend=cnt, fullgraph=True)
+        def fn(x):
+            cm = warnings.catch_warnings(record=True)
+            log = cm.__enter__()
+            y = x.sin()
+            cm.__exit__(None, None, None)
+            return y, log
+
+        x = torch.randn(8)
+        y, log = fn(x)
+        self.assertEqual(y, x.sin())
+        self.assertEqual(log, [])
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_tensor_build_list_unpack(self):
         def fn(x):
             # seen in fastNLP_Bert
@@ -8113,6 +8130,26 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             return mro, cls.mro()
 
         self.assertEqual(fn(Foo), ([Foo, object, 1], [Foo, object]))
+
+    def test_type_mro_method_metaclass_and_builtin(self):
+        class Meta(type):
+            pass
+
+        class Foo(metaclass=Meta):
+            pass
+
+        class Bar(Foo):
+            pass
+
+        def fn(cls, x):
+            return cls.mro(), int.mro(), bool.mro(), x + 1
+
+        x = torch.ones(1)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(Bar, x), fn(Bar, x))
+        # The guard on the metaclass sees the new override.
+        Meta.mro = lambda cls: [cls, object]
+        self.assertEqual(torch.compile(fn, backend="eager")(Bar, x), fn(Bar, x))
 
     def test_type_mro_method_not_cached_mro(self):
         class Base:
@@ -20132,6 +20169,19 @@ A.last
         self.assertEqual(res, t.sin())
 
     @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_metaclass_property(self):
+        def fn(x):
+            @enum.unique
+            class Color(enum.Enum):
+                RED = 1
+                GREEN = 2
+
+            return x + 1, [(k, v.value) for k, v in Color.__members__.items()]
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
     def test_build_class_closure_shared_mutation(self):
         def fn(t, wrap_in_tuple):
             state = ([],) if wrap_in_tuple else []
@@ -21554,6 +21604,45 @@ def forward(self, L_x_ : torch.Tensor):
         self.assertEqual(fn_split(t), torch.tensor(13))
         self.assertEqual(fn_compile_and_search(t), torch.tensor(15))
         self.assertEqual(fn_escape(t), torch.tensor(11))
+
+    @parametrize("op", ["cast", "add", "neg", "truth", "sqrt"])
+    def test_constant_fold_skips_unspecialized_float(self, op):
+        # random.random() traces to an UnspecializedPythonVariable, which has no
+        # constant value, so these must be traced rather than constant folded.
+        call = {
+            "cast": lambda: typing.cast(float, random.random()),
+            "add": lambda: operator.add(random.random(), 1.0),
+            "neg": lambda: operator.neg(random.random()),
+            "truth": lambda: operator.truth(random.random()),
+            "sqrt": lambda: math.sqrt(random.random()),
+        }[op]
+
+        def fn(x):
+            return x * call()
+
+        x = torch.ones(3)
+        random.seed(0)
+        ref = fn(x)
+        random.seed(0)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), ref)
+
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_data_dependent_branch_before_any_graph_node(self):
+        # random.random() becomes a graph input, so the graph break in the
+        # inlined helper bubbles up before the graph has any node to print.
+        def helper(r):
+            if r:
+                return 2
+            return 3
+
+        def fn(x):
+            return x * helper(random.random())
+
+        x = torch.ones(3)
+        random.seed(0)
+        ref = fn(x)
+        random.seed(0)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), ref)
 
     @torch._dynamo.config.patch(recompile_limit=2)
     def test_compile_exec_function_no_cache_thrash(self):
